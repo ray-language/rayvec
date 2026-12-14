@@ -27,6 +27,9 @@ pub struct Hit {
     /// 1-based ranks in each list (0: not in it).
     vector_rank: int,
     text_rank: int,
+    /// Cosine similarity of the query and the document (1 the same direction, 0 unrelated),
+    /// an absolute measure to set a threshold on; none in a text-only search.
+    similarity: Option<float>,
 }
 
 pub struct Info {
@@ -356,14 +359,20 @@ fn by_vector(c: Coll, q: Query, n: int) -> [int] {
     top.map(fn(x: (float, int)) -> int { x.1 })
 }
 
-fn hit(c: Coll, node: int, score: float, vr: int, tr: int) -> Hit {
+fn hit(c: Coll, q: Query, node: int, score: float, vr: int, tr: int) -> Hit {
+    let sim = if (q.vec.len() == c.dim) {
+        Option.Some(1.0 - vector.distance(q.vec, c.graph.vecs[node]))
+    } else {
+        Option.None
+    };
     Hit {
         id: c.ids[node],
         text: c.texts[node],
         meta: c.metas[node],
         score: score,
         vector_rank: vr,
-        text_rank: tr
+        text_rank: tr,
+        similarity: sim
     }
 }
 
@@ -421,7 +430,7 @@ fn search(s: State, q: Query) -> Result<[Hit], string> {
     });
     let top = if (ranked.len() > q.k) { ranked.slice(0, q.k) } else { ranked };
     Result.Ok(top.map(fn(node: int) -> Hit {
-        hit(c, node, score.get_or(node, 0.0), vrank.get_or(node, 0), trank.get_or(node, 0))
+        hit(c, q, node, score.get_or(node, 0.0), vrank.get_or(node, 0), trank.get_or(node, 0))
     }))
 }
 
