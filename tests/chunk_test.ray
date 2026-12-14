@@ -1,0 +1,22 @@
+import chunk;
+
+@test
+fn splits_by_headings_and_size() {
+    let text = "# Intro\n\nFirst paragraph\nstill first.\n\nSecond one.\n\n## Deploy\n\nRun make release.\n\n"
+        + "word ".repeat(60).trim()
+        + "\n";
+    let cs = chunk.split(text, 120);
+    assert_eq(cs[0].heading, "Intro");
+    assert_eq(cs[0].line, 1);
+    assert_eq(cs[0].text, "# Intro\n\nFirst paragraph\nstill first.\n\nSecond one.");
+    assert_eq(cs[1].heading, "Deploy");
+    assert_eq(cs[1].line, 8);
+    assert(cs[1].text.starts_with("## Deploy\n\nRun make release."));
+    // The long paragraph did not fit next to it.
+    assert_eq(cs[2].heading, "Deploy");
+    assert_eq(cs[2].line, 12);
+    assert(cs[2].text.starts_with("word word"));
+    assert_eq(cs.len(), 3);
+    assert_eq(chunk.split("", 100).len(), 0);
+    assert_eq(chunk.split("one line", 100)[0].text, "one line");
+}

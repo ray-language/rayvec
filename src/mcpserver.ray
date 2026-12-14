@@ -1,0 +1,176 @@
+//! rayvec over MCP (`rayvec mcp`): an assistant or an agent searches a running rayvec through its
+//! API, and can add or remove documents. Adding is a write that can be undone (by deleting what
+//! was added, or putting the old text back under the same id); deleting cannot.
+
+import std/json;
+import std/url;
+import mcp/serve;
+import client;
+from std/json import Json;
+from mcp/serve import Provider;
+
+pub const VERSION: string = "0.1.0";
+
+const INSTRUCTIONS: string = `rayvec keeps collections of text documents and finds them by meaning (embeddings, HNSW) and by words (BM25); hybrid search fuses both and is the default. Each hit says its rank in each list: a hit found only by words matched an exact term, one found only by vector is related in meaning. Metadata filters match exactly. Quote document ids when you use what you found.`;
+
+const SEARCH_SCHEMA: string = `{"type":"object","properties":{
+"collection":{"type":"string"},
+"query":{"type":"string"},
+"k":{"type":"integer","minimum":1,"maximum":50,"description":"Default 5"},
+"mode":{"type":"string","enum":["hybrid","vector","text"],"description":"Default hybrid"},
+"filter":{"type":"object","description":"Metadata that must match exactly, like {\\"path\\": \\"docs/deploy.md\\"}"}},
+"required":["collection","query"]}`;
+
+const GET_SCHEMA: string = `{"type":"object","properties":{"collection":{"type":"string"},"id":{"type":"string"}},"required":["collection","id"]}`;
+
+const ADD_SCHEMA: string = `{"type":"object","properties":{
+"collection":{"type":"string","description":"Created on first use"},
+"documents":{"type":"array","items":{"type":"object","properties":{
+"id":{"type":"string","description":"Optional; the same id replaces"},
+"text":{"type":"string"},
+"meta":{"type":"object"}},"required":["text"]}}},
+"required":["collection","documents"]}`;
+
+fn text(args: Json, key: string) -> string {
+    json.get_string(args, key).unwrap_or("")
+}
+
+pub fn list_collections(c: client.Conn) -> Result<string, string> {
+    let j = client.call(c, "GET", "/v1/collections", "")?;
+    let cs = json.get_array(j, "collections").unwrap_or([]);
+    if (cs.len() == 0) {
+        return Result.Ok("No collections.");
+    }
+    Result.Ok(cs
+        .map(fn(x: Json) -> string {
+        "${json.get_string(x, "name").unwrap_or("?")}: ${json.get_int(x, "docs").unwrap_or(0)} documents, ${json.get_int(x, "dim").unwrap_or(0)} dimensions, embedded with ${json.get_string(x, "embedder").unwrap_or("?")}"
+    })
+        .join("\n"))
+}
+
+fn short(s: string, n: int) -> string {
+    let one = s.replace("\n", " ");
+    if (one.len() <= n) { one } else { one.substring(0, n) + "…" }
+}
+
+/// One hit as the model reads it: id, where it ranked, its metadata, and its text.
+pub fn hit_text(h: Json, n: int) -> string {
+    let vr = json.get_int(h, "vector_rank").unwrap_or(0);
+    let tr = json.get_int(h, "text_rank").unwrap_or(0);
+    var found: [string] = [];
+    if (vr > 0) {
+        found.push("meaning #${vr}");
+    }
+    if (tr > 0) {
+        found.push("words #${tr}");
+    }
+    let meta = match (json.member(h, "meta")) {
+        Option.Some(Json.JNull) => "",
+        Option.Some(m) => " ${json.stringify(m)}",
+        Option.None => "",
+    };
+    "${n}. [${json.get_string(h, "id").unwrap_or("?")}] (${found.join(", ")})${meta}\n${short(json.get_string(h, "text").unwrap_or(""), 600)}"
+}
+
+pub fn search(c: client.Conn, args: Json) -> Result<string, string> {
+    let coll = text(args, "collection");
+    let query = text(args, "query");
+    if (coll == "" || query == "") {
+        return Result.Err("'collection' and 'query' are required");
+    }
+    var body = json.obj()
+        .field("query", query)
+        .field("k", json.get_int(args, "k").unwrap_or(5))
+        .field("mode", if (text(args, "mode") == "") { "hybrid" } else { text(args, "mode") });
+    match (json.member(args, "filter")) {
+        Option.Some(f) => body = body.field("filter", f),
+        Option.None => { },
+    }
+    let j = client.call(c, "POST", client.coll_path(coll) + "/search", body.render())?;
+    let hits = json.get_array(j, "hits").unwrap_or([]);
+    if (hits.len() == 0) {
+        return Result.Ok("Nothing found in ${coll}.");
+    }
+    var out: [string] = [];
+    for i in 0..hits.len() {
+        out.push(hit_text(hits[i], i + 1));
+    }
+    Result.Ok(out.join("\n\n"))
+}
+
+pub fn get_document(c: client.Conn, args: Json) -> Result<string, string> {
+    let coll = text(args, "collection");
+    let id = text(args, "id");
+    let j = client.call(c, "GET", client.coll_path(coll) + "/docs/${url.url_encode(id)}", "")?;
+    let meta = json.member(j, "meta")
+        .map(fn(m: Json) -> string { json.stringify(m) })
+        .unwrap_or("null");
+    Result.Ok("[${id}] ${meta}\n${json.get_string(j, "text").unwrap_or("")}")
+}
+
+pub fn add_documents(c: client.Conn, args: Json) -> Result<string, string> {
+    let coll = text(args, "collection");
+    let docs = json.member(args, "documents").ok_or("'documents' is required")?;
+    let j = client.call(
+        c,
+        "POST",
+        client.coll_path(coll) + "/docs",
+        json.obj().field("docs", docs).render()
+    )?;
+    let ids = json.get_array(j, "ids").unwrap_or([]).map(fn(x: Json) -> string {
+        json.as_string(x).unwrap_or("")
+    });
+    Result.Ok("${ids.len()} document(s) in ${coll}: ${ids.join(", ")}")
+}
+
+pub fn delete_document(c: client.Conn, args: Json) -> Result<string, string> {
+    let coll = text(args, "collection");
+    let id = text(args, "id");
+    let j = client.call(c, "DELETE", client.coll_path(coll) + "/docs/${url.url_encode(id)}", "")?;
+    if (json.get_bool(j, "deleted").unwrap_or(false)) {
+        Result.Ok("deleted ${id} from ${coll}")
+    } else {
+        Result.Ok("${coll} had no ${id}")
+    }
+}
+
+pub fn build(c: client.Conn) -> Provider {
+    var p = serve.provider("rayvec", VERSION);
+    p.instructions = INSTRUCTIONS;
+    serve.read_only_tool(
+        p,
+        "list_collections",
+        "Every collection: how many documents, vector size, and the embedder that filled it.",
+        "",
+        fn(args: Json) -> Result<string, string> { list_collections(c) }
+    );
+    serve.read_only_tool(
+        p,
+        "search",
+        "Finds documents by meaning and by words (hybrid), or by one of them. Each hit has its id, how it ranked in each list, its metadata and its text.",
+        SEARCH_SCHEMA,
+        fn(args: Json) -> Result<string, string> { search(c, args) }
+    );
+    serve.read_only_tool(
+        p,
+        "get_document",
+        "One document whole, by collection and id.",
+        GET_SCHEMA,
+        fn(args: Json) -> Result<string, string> { get_document(c, args) }
+    );
+    serve.write_tool(
+        p,
+        "add_documents",
+        "Adds documents to a collection (created on first use); an existing id is replaced. Returns their ids.",
+        ADD_SCHEMA,
+        fn(args: Json) -> Result<string, string> { add_documents(c, args) }
+    );
+    serve.tool(
+        p,
+        "delete_document",
+        "Removes one document from a collection. It cannot be undone.",
+        GET_SCHEMA,
+        fn(args: Json) -> Result<string, string> { delete_document(c, args) }
+    );
+    p
+}

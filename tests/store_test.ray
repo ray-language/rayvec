@@ -1,0 +1,137 @@
+import std/fs;
+import std/json;
+import bm25;
+import embed;
+import store;
+from std/json import Json;
+
+const NOTES: [(string, string, string)] = [
+    ("deploy", "ops", "Para desplegar, ejecuta make release y espera a que la CI quede verde."),
+    ("db", "ops", "La base de datos de producción es PostgreSQL 18 en el puerto 5432."),
+    (
+        "pool",
+        "ops",
+        "El error ECONNREFUSED al conectar con la base de datos suele ser el pool agotado."
+    ),
+    ("lunch", "team", "Los viernes comemos juntos en la terraza."),
+    ("vacation", "team", "Las vacaciones se piden con dos semanas de antelación.")
+];
+
+fn docs(e: embed.Embedder) -> [store.Doc] {
+    let vecs = embed.embed(e, NOTES.map(fn(n: (string, string, string)) -> string { n.2 }))
+        .unwrap();
+    var out: [store.Doc] = [];
+    for i in 0..NOTES.len() {
+        let (id, area, text) = NOTES[i];
+        out.push(
+            store.Doc {
+                id: id,
+                text: text,
+                meta: json.parse(`{"area":"${area}","n":${i}}`).unwrap(),
+                vec: vecs[i]
+            }
+        );
+    }
+    out
+}
+
+fn query(
+    e: embed.Embedder,
+    text: string,
+    mode: string,
+    filter: Map<string, string>
+) -> store.Query {
+    store.Query {
+        collection: "notes",
+        vec: embed.embed(e, [text]).unwrap()[0],
+        text: text,
+        k: 3,
+        mode: mode,
+        filter: filter
+    }
+}
+
+fn ids(hits: [store.Hit]) -> [string] {
+    hits.map(fn(h: store.Hit) -> string { h.id })
+}
+
+@test
+fn tokens_fold_case_and_accents() {
+    assert_eq(
+        bm25.tokens("Canción: ¡Producción-18, ÑANDÚ!"),
+        ["cancion", "produccion", "18", "ñandu"]
+    );
+}
+
+@test
+fn finds_by_words_meaning_and_filters() {
+    let dir = fs.make_temp_dir("rayvec-store").unwrap();
+    let e = embed.hashed(256);
+    let s = store.start(dir, store.default_tuning()).unwrap();
+    assert_eq(store.put_docs(s, "notes", embed.fingerprint(e), docs(e)).unwrap(), 5);
+    let none: Map<string, string> = Map.new();
+
+    let exact = store.find(s, query(e, "ECONNREFUSED", store.TEXT, none)).unwrap();
+    assert_eq(ids(exact), ["pool"]);
+    assert_eq(exact[0].text_rank, 1);
+    let both = store.find(s, query(e, "base de datos", store.HYBRID, none)).unwrap();
+    assert_eq(ids(both).slice(0, 2).sort(), ["db", "pool"]);
+    assert(both[0].vector_rank > 0 && both[0].text_rank > 0);
+    let vec_only = store.find(s, query(e, "vacaciones con antelación", store.VECTOR, none))
+        .unwrap();
+    assert_eq(vec_only[0].id, "vacation");
+    assert_eq(vec_only[0].text_rank, 0);
+
+    let team: Map<string, string> = Map.new();
+    team.insert("area", "team");
+    let filtered = store.find(s, query(e, "base de datos", store.HYBRID, team)).unwrap();
+    assert(ids(filtered).all(fn(id: string) -> bool { id == "lunch" || id == "vacation" }));
+    let numbered: Map<string, string> = Map.new();
+    numbered.insert("n", "3");
+    assert_eq(ids(store.find(s, query(e, "terraza", store.HYBRID, numbered)).unwrap()), ["lunch"]);
+
+    // Replace, delete, and the errors.
+    let changed = store.Doc {
+        id: "lunch",
+        text: "Los viernes ya no comemos juntos: ahora es el jueves.",
+        meta: json.parse(`{"area":"team"}`).unwrap(),
+        vec: embed.embed(e, ["jueves"]).unwrap()[0]
+    };
+    store.put_docs(s, "notes", embed.fingerprint(e), [changed]).unwrap();
+    assert_eq(
+        store.get(s, "notes", "lunch").unwrap().text,
+        "Los viernes ya no comemos juntos: ahora es el jueves."
+    );
+    assert_eq(ids(store.find(s, query(e, "terraza", store.TEXT, none)).unwrap()), []);
+    assert(store.delete_doc(s, "notes", "deploy").unwrap());
+    assert(!store.delete_doc(s, "notes", "deploy").unwrap());
+    assert(store.get(s, "notes", "deploy").is_none());
+    assert(store.find(s, query(e, "x", "fuzzy", none)).err().unwrap().contains("mode"));
+    assert(store.put_docs(s, "notes", "openai:other", docs(e))
+        .err()
+        .unwrap()
+        .contains("filled by hash:256"));
+    assert(store.put_docs(s, "../up", embed.fingerprint(e), docs(e)).is_err());
+    let infos = store.list(s);
+    assert_eq(infos.len(), 1);
+    assert_eq((infos[0].name, infos[0].docs, infos[0].dim), ("notes", 4, 256));
+    store.stop(s);
+
+    // A crash in the middle of a write leaves a torn line: the restart ignores it.
+    fs.append_file("${dir}/notes/log.jsonl", `{"op":"put","id":"half`).unwrap();
+    let again = store.start(dir, store.default_tuning()).unwrap();
+    assert_eq(store.list(again)[0].docs, 4);
+    assert_eq(
+        ids(store.find(again, query(e, "ECONNREFUSED", store.TEXT, none)).unwrap()),
+        ["pool"]
+    );
+    assert(store.get(again, "notes", "deploy").is_none());
+    assert(store.get(again, "notes", "lunch").unwrap().text.contains("jueves"));
+    // The restart rewrote the log with only what is alive.
+    let lines = fs.read_file("${dir}/notes/log.jsonl").unwrap().trim().split("\n");
+    assert_eq(lines.len(), 5);
+    assert(store.drop(again, "notes").unwrap());
+    assert_eq(store.list(again).len(), 0);
+    store.stop(again);
+    fs.remove_all(dir);
+}

@@ -1,0 +1,528 @@
+//! The collections, owned by one actor: documents (id, text, metadata, unit vector), an HNSW
+//! graph over the vectors and a BM25 index over the text. Every change goes first to the
+//! collection's log (`<data>/<name>/log.jsonl`, one JSON line per put or delete, synced per
+//! batch); at start the log is replayed into a fresh graph, and rewritten when most of it is
+//! history. A put with an id that exists replaces the document.
+
+import std/fs;
+import std/json;
+import hnsw;
+import bm25;
+import vector;
+from std/json import Json;
+
+pub struct Doc {
+    id: string,
+    text: string,
+    /// A JSON object (or null).
+    meta: Json,
+    vec: [float],
+}
+
+pub struct Hit {
+    id: string,
+    text: string,
+    meta: Json,
+    score: float,
+    /// 1-based ranks in each list (0: not in it).
+    vector_rank: int,
+    text_rank: int,
+}
+
+pub struct Info {
+    name: string,
+    docs: int,
+    dim: int,
+    embedder: string,
+}
+
+pub const HYBRID: string = "hybrid";
+
+pub const VECTOR: string = "vector";
+
+pub const TEXT: string = "text";
+
+pub struct Query {
+    collection: string,
+    /// The query's vector (empty for a text-only search).
+    vec: [float],
+    text: string,
+    k: int,
+    mode: string,
+    /// Metadata that must match exactly (strings, or numbers and booleans as text).
+    filter: Map<string, string>,
+}
+
+pub enum Msg {
+    Put(string, string, [Doc], Channel<Result<int, string>>),
+    Delete(string, string, Channel<Result<bool, string>>),
+    Get(string, string, Channel<Option<Doc>>),
+    Search(Query, Channel<Result<[Hit], string>>),
+    List(Channel<[Info]>),
+    Drop(string, Channel<Result<bool, string>>),
+    Stop(Channel<int>),
+}
+
+struct Coll {
+    name: string,
+    path: string,
+    embedder: string,
+    dim: int,
+    /// Per graph node: the document id, text and metadata ("" id: deleted).
+    ids: [string],
+    texts: [string],
+    metas: [Json],
+    node_of: Map<string, int>,
+    graph: hnsw.Hnsw,
+    words: bm25.Index,
+    /// Search beam.
+    ef: int,
+}
+
+pub struct Tuning {
+    m: int,
+    ef_construction: int,
+    ef_search: int,
+}
+
+pub fn default_tuning() -> Tuning {
+    Tuning { m: 16, ef_construction: 200, ef_search: 64 }
+}
+
+fn valid_name(name: string) -> bool {
+    if (name == "" || name.len() > 100 || name.starts_with(".")) {
+        return false;
+    }
+    for c in name.chars() {
+        let s = to_string(c);
+        if (!(c.is_alphanumeric() || s == "-" || s == "_" || s == ".")) {
+            return false;
+        }
+    }
+    true
+}
+
+fn empty(name: string, path: string, embedder: string, dim: int, t: Tuning) -> Coll {
+    Coll {
+        name: name,
+        path: path,
+        embedder: embedder,
+        dim: dim,
+        ids: [],
+        texts: [],
+        metas: [],
+        node_of: Map.new(),
+        graph: hnsw.new(t.m, t.ef_construction),
+        words: bm25.new(),
+        ef: t.ef_search
+    }
+}
+
+fn doc_line(d: Doc) -> string {
+    json.obj()
+        .field("op", "put")
+        .field("id", d.id)
+        .field("text", d.text)
+        .field("meta", d.meta)
+        .field("vec", d.vec)
+        .render()
+}
+
+fn header_line(embedder: string, dim: int) -> string {
+    json.obj().field("op", "meta").field("embedder", embedder).field("dim", dim).render()
+}
+
+// In memory only (the log is written by the caller).
+fn apply_put(c: Coll, d: Doc) {
+    apply_delete(c, d.id);
+    let node = hnsw.insert(c.graph, d.vec);
+    c.ids.push(d.id);
+    c.texts.push(d.text);
+    c.metas.push(d.meta);
+    c.node_of.insert(d.id, node);
+    bm25.add(c.words, node, d.text);
+}
+
+fn apply_delete(c: Coll, id: string) -> bool {
+    match (c.node_of.get(id)) {
+        Option.Some(node) => {
+            hnsw.remove(c.graph, node);
+            bm25.remove(c.words, node, c.texts[node]);
+            c.ids[node] = "";
+            c.node_of.remove(id);
+            true
+        },
+        Option.None => false,
+    }
+}
+
+/// Reads a collection's log: the live documents, in log order, and its header.
+fn replay(path: string) -> Result<(string, int, [Doc], int, bool), string> {
+    let text = fs.read_file(path)?;
+    var embedder = "";
+    var dim = 0;
+    let order: [string] = [];
+    let live: Map<string, Doc> = Map.new();
+    var lines = 0;
+    var torn = false;
+    for line in text.split("\n") {
+        if (line.trim() == "") {
+            continue;
+        }
+        let j = match (json.parse(line)) {
+            Result.Ok(j) => j,
+            // A line cut by a crash in the middle of a write: the rest never happened.
+            Result.Err(_) => {
+                torn = true;
+                break;
+            },
+        };
+        lines = lines + 1;
+        match (json.get_string(j, "op").unwrap_or("")) {
+            "meta" => {
+                embedder = json.get_string(j, "embedder").unwrap_or("");
+                dim = json.get_int(j, "dim").unwrap_or(0);
+            },
+            "put" => {
+                let id = json.get_string(j, "id").unwrap_or("");
+                let d = Doc {
+                    id: id,
+                    text: json.get_string(j, "text").unwrap_or(""),
+                    meta: json.member(j, "meta").unwrap_or(Json.JNull),
+                    vec: json.get_array(j, "vec")
+                        .unwrap_or([])
+                        .map(fn(x: Json) -> float { json.as_float(x).unwrap_or(0.0) })
+                };
+                if (!live.contains_key(id)) {
+                    order.push(id);
+                }
+                live.insert(id, d);
+            },
+            "del" => {
+                live.remove(json.get_string(j, "id").unwrap_or(""));
+            },
+            _ => { },
+        }
+    }
+    var docs: [Doc] = [];
+    for id in order {
+        match (live.get(id)) {
+            Option.Some(d) => docs.push(d),
+            Option.None => { },
+        }
+    }
+    Result.Ok((embedder, dim, docs, lines, torn))
+}
+
+/// Writes `lines` to `path` through a temporary file and a rename, synced.
+fn rewrite(path: string, lines: [string]) -> Result<int, string> {
+    let tmp = path + ".tmp";
+    let h = fs.open(tmp, "w")?;
+    for l in lines {
+        fs.write(h, l + "\n")?;
+    }
+    fs.sync(h)?;
+    close(h);
+    fs.rename(tmp, path)
+}
+
+fn load(data: string, name: string, t: Tuning) -> Result<Coll, string> {
+    let path = "${data}/${name}/log.jsonl";
+    let (embedder, dim, docs, lines, torn) = replay(path)?;
+    let c = empty(name, path, embedder, dim, t);
+    for d in docs {
+        apply_put(c, d);
+    }
+    // A torn tail, or mostly history: keep only what is alive.
+    if (torn || lines > 2 * docs.len() + 1) {
+        rewrite(path, [header_line(embedder, dim)] + docs.map(doc_line))?;
+    }
+    Result.Ok(c)
+}
+
+fn append(path: string, lines: [string]) -> Result<int, string> {
+    let h = fs.open(path, "a")?;
+    for l in lines {
+        fs.write(h, l + "\n")?;
+    }
+    fs.sync_data(h)?;
+    close(h);
+    Result.Ok(lines.len())
+}
+
+struct State {
+    data: string,
+    tuning: Tuning,
+    colls: Map<string, Coll>,
+}
+
+fn put(s: State, name: string, embedder: string, docs: [Doc]) -> Result<int, string> {
+    if (!valid_name(name)) {
+        return Result.Err(
+            "a collection name is 1-100 letters, digits, '-', '_' or '.', not starting with '.'"
+        );
+    }
+    if (docs.len() == 0) {
+        return Result.Ok(0);
+    }
+    let dim = docs[0].vec.len();
+    for d in docs {
+        if (d.id == "") {
+            return Result.Err("every document needs an id");
+        }
+        if (d.vec.len() != dim) {
+            return Result.Err("vectors of different sizes in one batch");
+        }
+    }
+    let c = match (s.colls.get(name)) {
+        Option.Some(c) => c,
+        Option.None => {
+            fs.mkdir("${s.data}/${name}")?;
+            let path = "${s.data}/${name}/log.jsonl";
+            append(path, [header_line(embedder, dim)])?;
+            let fresh = empty(name, path, embedder, dim, s.tuning);
+            s.colls.insert(name, fresh);
+            fresh
+        },
+    };
+    if (c.embedder != embedder) {
+        return Result.Err(
+            "collection '${name}' was filled by ${c.embedder}; this server embeds with ${embedder}"
+        );
+    }
+    if (c.dim != dim) {
+        return Result.Err("collection '${name}' holds vectors of ${c.dim}, not ${dim}");
+    }
+    append(c.path, docs.map(doc_line))?;
+    for d in docs {
+        apply_put(c, d);
+    }
+    s.colls.insert(name, c);
+    Result.Ok(docs.len())
+}
+
+fn delete(s: State, name: string, id: string) -> Result<bool, string> {
+    let c = s.colls.get(name).ok_or("no collection '${name}'")?;
+    if (!c.node_of.contains_key(id)) {
+        return Result.Ok(false);
+    }
+    append(c.path, [json.obj().field("op", "del").field("id", id).render()])?;
+    let gone = apply_delete(c, id);
+    s.colls.insert(name, c);
+    Result.Ok(gone)
+}
+
+fn get_doc(s: State, name: string, id: string) -> Option<Doc> {
+    let c = s.colls.get(name)?;
+    let node = c.node_of.get(id)?;
+    Option.Some(Doc { id: id, text: c.texts[node], meta: c.metas[node], vec: c.graph.vecs[node] })
+}
+
+fn meta_value(meta: Json, key: string) -> string {
+    match (json.member(meta, key)) {
+        Option.Some(Json.JStr(v)) => v,
+        Option.Some(Json.JNull) => "",
+        Option.Some(other) => json.stringify(other),
+        Option.None => "",
+    }
+}
+
+fn matches(c: Coll, node: int, filter: Map<string, string>) -> bool {
+    if (c.ids[node] == "") {
+        return false;
+    }
+    for (k, v) in filter {
+        if (meta_value(c.metas[node], k) != v) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Nearest by vector: the graph, or every matching document when there is a filter (exact, and
+/// a filter usually leaves few).
+fn by_vector(c: Coll, q: Query, n: int) -> [int] {
+    if (q.filter.len() == 0) {
+        return hnsw.search(c.graph, q.vec, n, c.ef).map(fn(x: (float, int)) -> int { x.1 });
+    }
+    var scored: [(float, int)] = [];
+    for node in 0..c.ids.len() {
+        if (matches(c, node, q.filter)) {
+            scored.push((vector.distance(q.vec, c.graph.vecs[node]), node));
+        }
+    }
+    let ranked = sort_by(scored, fn(a: (float, int), b: (float, int)) -> bool { a.0 < b.0 });
+    let top = if (ranked.len() > n) { ranked.slice(0, n) } else { ranked };
+    top.map(fn(x: (float, int)) -> int { x.1 })
+}
+
+fn hit(c: Coll, node: int, score: float, vr: int, tr: int) -> Hit {
+    Hit {
+        id: c.ids[node],
+        text: c.texts[node],
+        meta: c.metas[node],
+        score: score,
+        vector_rank: vr,
+        text_rank: tr
+    }
+}
+
+/// Reciprocal rank fusion: each list gives 1/(60 + rank); the sums decide.
+pub const RRF_K: float = 60.0;
+
+fn search(s: State, q: Query) -> Result<[Hit], string> {
+    let c = s.colls.get(q.collection).ok_or("no collection '${q.collection}'")?;
+    if (q.k < 1) {
+        return Result.Err("k must be at least 1");
+    }
+    let want_vec = q.mode == VECTOR || q.mode == HYBRID;
+    let want_text = q.mode == TEXT || q.mode == HYBRID;
+    if (!want_vec && !want_text) {
+        return Result.Err("mode is hybrid, vector or text");
+    }
+    if (want_vec && q.vec.len() != c.dim) {
+        return Result.Err(
+            "the query vector has ${q.vec.len()} dimensions; the collection, ${c.dim}"
+        );
+    }
+    let n = if (q.mode == HYBRID) {
+        if (q.k * 4 > 20) { q.k * 4 } else { 20 }
+    } else { q.k };
+    let vlist = if (want_vec) { by_vector(c, q, n) } else { [] };
+    let filter = q.filter;
+    let tlist = if (want_text) {
+        bm25.search(c.words, q.text, n, fn(node: int) -> bool { matches(c, node, filter) })
+            .map(fn(x: (float, int)) -> int { x.1 })
+    } else {
+        []
+    };
+    let score: Map<int, float> = Map.new();
+    let vrank: Map<int, int> = Map.new();
+    let trank: Map<int, int> = Map.new();
+    var order: [int] = [];
+    for i in 0..vlist.len() {
+        let node = vlist[i];
+        vrank.insert(node, i + 1);
+        score.insert(node, score.get_or(node, 0.0) + 1.0 / (RRF_K + (i + 1) as float));
+        if (!order.contains(node)) {
+            order.push(node);
+        }
+    }
+    for i in 0..tlist.len() {
+        let node = tlist[i];
+        trank.insert(node, i + 1);
+        score.insert(node, score.get_or(node, 0.0) + 1.0 / (RRF_K + (i + 1) as float));
+        if (!order.contains(node)) {
+            order.push(node);
+        }
+    }
+    let ranked = sort_by(order, fn(a: int, b: int) -> bool {
+        score.get_or(a, 0.0) > score.get_or(b, 0.0)
+    });
+    let top = if (ranked.len() > q.k) { ranked.slice(0, q.k) } else { ranked };
+    Result.Ok(top.map(fn(node: int) -> Hit {
+        hit(c, node, score.get_or(node, 0.0), vrank.get_or(node, 0), trank.get_or(node, 0))
+    }))
+}
+
+fn infos(s: State) -> [Info] {
+    var out: [Info] = [];
+    for name in s.colls.keys().sort() {
+        let c = s.colls.get(name).unwrap();
+        out.push(Info { name: name, docs: c.node_of.len(), dim: c.dim, embedder: c.embedder });
+    }
+    out
+}
+
+fn drop_coll(s: State, name: string) -> Result<bool, string> {
+    if (!s.colls.contains_key(name)) {
+        return Result.Ok(false);
+    }
+    s.colls.remove(name);
+    fs.remove_all("${s.data}/${name}")?;
+    Result.Ok(true)
+}
+
+fn actor(s: State, inbox: Channel<Msg>) {
+    while (true) {
+        match (recv(inbox)) {
+            Option.Some(Msg.Put(name, embedder, docs, reply)) => send(reply, put(s, name, embedder, docs)),
+            Option.Some(Msg.Delete(name, id, reply)) => send(reply, delete(s, name, id)),
+            Option.Some(Msg.Get(name, id, reply)) => send(reply, get_doc(s, name, id)),
+            Option.Some(Msg.Search(q, reply)) => send(reply, search(s, q)),
+            Option.Some(Msg.List(reply)) => send(reply, infos(s)),
+            Option.Some(Msg.Drop(name, reply)) => send(reply, drop_coll(s, name)),
+            Option.Some(Msg.Stop(done)) => {
+                send(done, 1);
+                break;
+            },
+            Option.None => break,
+        }
+    }
+}
+
+/// Opens every collection under `data` and starts the actor.
+pub fn start(data: string, t: Tuning) -> Result<Channel<Msg>, string> {
+    fs.mkdir(data)?;
+    let colls: Map<string, Coll> = Map.new();
+    for name in fs.list_dir(data)? {
+        if (fs.exists("${data}/${name}/log.jsonl")) {
+            colls.insert(name, load(data, name, t)?);
+        }
+    }
+    let inbox: Channel<Msg> = Channel.bounded(64);
+    let s = State { data: data, tuning: t, colls: colls };
+    spawn(fn() {
+        actor(s, inbox);
+    });
+    Result.Ok(inbox)
+}
+
+pub fn stop(ch: Channel<Msg>) {
+    let done: Channel<int> = Channel.bounded(1);
+    send(ch, Msg.Stop(done));
+    recv(done);
+}
+
+// ---- the calls, for whoever holds the channel
+
+pub fn put_docs(
+    ch: Channel<Msg>,
+    name: string,
+    embedder: string,
+    docs: [Doc]
+) -> Result<int, string> {
+    let r: Channel<Result<int, string>> = Channel.bounded(1);
+    send(ch, Msg.Put(name, embedder, docs, r));
+    recv(r).unwrap_or(Result.Err("the store is gone"))
+}
+
+pub fn delete_doc(ch: Channel<Msg>, name: string, id: string) -> Result<bool, string> {
+    let r: Channel<Result<bool, string>> = Channel.bounded(1);
+    send(ch, Msg.Delete(name, id, r));
+    recv(r).unwrap_or(Result.Err("the store is gone"))
+}
+
+pub fn get(ch: Channel<Msg>, name: string, id: string) -> Option<Doc> {
+    let r: Channel<Option<Doc>> = Channel.bounded(1);
+    send(ch, Msg.Get(name, id, r));
+    recv(r).unwrap_or(Option.None)
+}
+
+pub fn find(ch: Channel<Msg>, q: Query) -> Result<[Hit], string> {
+    let r: Channel<Result<[Hit], string>> = Channel.bounded(1);
+    send(ch, Msg.Search(q, r));
+    recv(r).unwrap_or(Result.Err("the store is gone"))
+}
+
+pub fn list(ch: Channel<Msg>) -> [Info] {
+    let r: Channel<[Info]> = Channel.bounded(1);
+    send(ch, Msg.List(r));
+    recv(r).unwrap_or([])
+}
+
+pub fn drop(ch: Channel<Msg>, name: string) -> Result<bool, string> {
+    let r: Channel<Result<bool, string>> = Channel.bounded(1);
+    send(ch, Msg.Drop(name, r));
+    recv(r).unwrap_or(Result.Err("the store is gone"))
+}

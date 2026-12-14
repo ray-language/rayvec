@@ -1,0 +1,50 @@
+//! The store and the API together, on a listener the caller opened (port 0 in tests).
+
+import std/net;
+import net/webserver;
+import api;
+import config;
+import store;
+
+pub struct Running {
+    port: int,
+    store: Channel<store.Msg>,
+    stop_http: Channel<int>,
+    done: Channel<Result<int, string>>,
+}
+
+pub fn start(cfg: config.Config, listener: int) -> Result<Running, string> {
+    let st = store.start(cfg.data, cfg.tuning)?;
+    let ctx = api.Ctx { store: st, embedder: cfg.embedder, token: cfg.token };
+    let stop_http: Channel<int> = Channel.bounded(1);
+    let done: Channel<Result<int, string>> = Channel.bounded(1);
+    spawn(fn() {
+        var opts = webserver.options();
+        var limits = webserver.default_limits();
+        limits.max_body_bytes = 16 * 1024 * 1024;
+        opts.limits = limits;
+        opts.stop = stop_http;
+        opts.has_stop = true;
+        opts.no_stdout = true;
+        opts.drain_ms = 2000;
+        send(
+            done,
+            webserver.serve_options_on(
+                listener,
+                opts,
+                fn() -> fn(webserver.Request) -> webserver.Response {
+                    fn(req: webserver.Request) -> webserver.Response { api.handle(ctx, req) }
+                }
+            )
+        );
+    });
+    Result.Ok(
+        Running { port: net.local_port(listener), store: st, stop_http: stop_http, done: done }
+    )
+}
+
+pub fn stop(r: Running) {
+    send(r.stop_http, 1);
+    recv(r.done);
+    store.stop(r.store);
+}

@@ -1,0 +1,104 @@
+//! Splitting a text file into pieces worth embedding: paragraphs (blank-line separated) joined
+//! up to a size, a Markdown heading always starting a new piece and travelling with it as
+//! context. A paragraph longer than the size is cut at line ends.
+
+pub struct Chunk {
+    text: string,
+    /// 1-based line where it starts.
+    line: int,
+    /// The last Markdown heading above it ("" if none).
+    heading: string,
+}
+
+fn is_heading(line: string) -> bool {
+    let t = line.trim();
+    t.starts_with("#")
+        && (t.starts_with("# ")
+            || t.starts_with("## ")
+            || t.starts_with("### ")
+            || t.starts_with("#### "))
+}
+
+fn heading_text(line: string) -> string {
+    var t = line.trim();
+    while (t.starts_with("#")) {
+        t = t.substring(1, t.len());
+    }
+    t.trim()
+}
+
+struct Builder {
+    out: [Chunk],
+    lines: [string],
+    start: int,
+    heading: string,
+}
+
+fn flush(b: Builder) {
+    let text = b.lines.join("\n").trim();
+    if (text != "") {
+        b.out.push(Chunk { text: text, line: b.start, heading: b.heading });
+    }
+    b.lines = [];
+}
+
+/// The pieces of `text`, each at most about `max_chars` long.
+pub fn split(text: string, max_chars: int) -> [Chunk] {
+    var b = Builder { out: [], lines: [], start: 1, heading: "" };
+    var size = 0;
+    var para: [string] = [];
+    var para_start = 1;
+    let lines = text.split("\n");
+    var i = 0;
+    while (i <= lines.len()) {
+        let at_end = i == lines.len();
+        let line = if (at_end) { "" } else { lines[i] };
+        let n = i + 1;
+        let ends_para = at_end || line.trim() == "" || is_heading(line);
+        if (!ends_para) {
+            if (para.len() == 0) {
+                para_start = n;
+            }
+            para.push(line);
+            i = i + 1;
+            continue;
+        }
+        // A paragraph is complete: add it to the piece, or start a new piece with it.
+        if (para.len() > 0) {
+            let p = para.join("\n");
+            if (size > 0 && size + p.len() > max_chars) {
+                flush(b);
+                size = 0;
+            }
+            if (b.lines.len() == 0) {
+                b.start = para_start;
+            }
+            // A paragraph bigger than a piece is cut at line ends.
+            var line_at = para_start;
+            for l in para {
+                if (size > 0 && size + l.len() > max_chars) {
+                    flush(b);
+                    size = 0;
+                    b.start = line_at;
+                }
+                b.lines.push(l);
+                size = size + l.len() + 1;
+                line_at = line_at + 1;
+            }
+            b.lines.push("");
+            para = [];
+        }
+        if (!at_end && is_heading(line)) {
+            flush(b);
+            size = 0;
+            b.heading = heading_text(line);
+            b.start = n;
+            b.lines.push(line);
+            b.lines.push("");
+            size = line.len() + 1;
+        }
+        i = i + 1;
+    }
+    flush(b);
+    b.out
+}

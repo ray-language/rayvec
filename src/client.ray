@@ -1,0 +1,31 @@
+//! A client of the API, for the command line and the MCP server.
+
+import std/json;
+import std/url;
+import net/http;
+from std/json import Json;
+
+pub struct Conn {
+    api: string,
+    token: string,
+}
+
+pub fn call(c: Conn, method: string, path: string, body: string) -> Result<Json, string> {
+    var h: Map<string, string> = Map.new();
+    h.insert("Content-Type", "application/json");
+    if (c.token != "") {
+        h.insert("Authorization", "Bearer ${c.token}");
+    }
+    let r = http.request_bytes(method, c.api + path, body.to_bytes(), h, 120000)
+        .map_err(fn(e: string) -> string { "rayvec at ${c.api}: ${e}" })?;
+    let j = json.parse(from_utf8(r.body).unwrap_or(""))
+        .map_err(fn(e: string) -> string { "rayvec answered ${r.status} without JSON" })?;
+    if (r.status != 200) {
+        return Result.Err("rayvec: ${r.status} ${json.get_string(j, "error").unwrap_or("")}");
+    }
+    Result.Ok(j)
+}
+
+pub fn coll_path(name: string) -> string {
+    "/v1/collections/${url.url_encode(name)}"
+}

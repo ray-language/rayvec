@@ -1,0 +1,145 @@
+//! Text to vectors. Two embedders:
+//!
+//! - `openai`: any server with OpenAI's `POST /embeddings` (OpenAI, Ollama, llama.cpp, vLLM,
+//!   Voyage…). `llm` has no embeddings, so this is its own small client.
+//! - `hash`: no model and no network. Each token and each pair of neighbouring tokens is hashed
+//!   (CRC-32) into one of `dim` signed buckets. It knows nothing of meaning, only of shared words,
+//!   but it is deterministic, instant, and enough for tests, demos and keyword-ish recall.
+//!
+//! A collection remembers the fingerprint of the embedder that filled it, and refuses another.
+
+import std/inflate;
+import std/json;
+import std/math;
+import net/http;
+import bm25;
+import vector;
+from std/json import Json;
+
+pub const HASH: string = "hash";
+
+pub const OPENAI: string = "openai";
+
+pub struct Embedder {
+    kind: string,
+    base_url: string,
+    model: string,
+    key: string,
+    /// The size of the hash embedder's vectors (an `openai` one gives its own).
+    dim: int,
+    /// How many texts go in one request.
+    batch: int,
+    timeout_ms: int,
+}
+
+pub fn hashed(dim: int) -> Embedder {
+    Embedder { kind: HASH, base_url: "", model: "", key: "", dim: dim, batch: 256, timeout_ms: 0 }
+}
+
+pub fn remote(base_url: string, model: string, key: string) -> Embedder {
+    Embedder {
+        kind: OPENAI,
+        base_url: base_url,
+        model: model,
+        key: key,
+        dim: 0,
+        batch: 64,
+        timeout_ms: 60000
+    }
+}
+
+/// What a collection remembers about the embedder that filled it.
+pub fn fingerprint(e: Embedder) -> string {
+    if (e.kind == HASH) { "hash:${e.dim}" } else { "openai:${e.model}" }
+}
+
+fn bucket(e: Embedder, feature: string, v: [float]) {
+    let h = inflate.crc32(feature.to_bytes());
+    let i = h % e.dim;
+    let sign = if ((h / e.dim) % 2 == 0) { 1.0 } else { -1.0 };
+    v[i] = v[i] + sign;
+}
+
+pub fn hash_one(e: Embedder, text: string) -> [float] {
+    var v: [float] = [];
+    for i in 0..e.dim {
+        v.push(0.0);
+    }
+    let ts = bm25.tokens(text);
+    for i in 0..ts.len() {
+        bucket(e, ts[i], v);
+        if (i + 1 < ts.len()) {
+            bucket(e, "${ts[i]} ${ts[i + 1]}", v);
+        }
+    }
+    // Damp repeated features: a word said ten times is not ten times the topic.
+    vector.normalize(v.map(fn(x: float) -> float {
+        if (x > 0.0) {
+            math.ln(1.0 + x)
+        } else if (x < 0.0) {
+            0.0 - math.ln(1.0 - x)
+        } else {
+            0.0
+        }
+    }))
+}
+
+fn remote_batch(e: Embedder, texts: [string]) -> Result<[[float]], string> {
+    let body = json.obj().field("model", e.model).field("input", texts).render();
+    var h: Map<string, string> = Map.new();
+    h.insert("Content-Type", "application/json");
+    if (e.key != "") {
+        h.insert("Authorization", "Bearer ${e.key}");
+    }
+    let base = if (e.base_url.ends_with("/")) {
+        e.base_url.substring(0, e.base_url.len() - 1)
+    } else {
+        e.base_url
+    };
+    let url = base + "/embeddings";
+    let r = http.request_bytes("POST", url, body.to_bytes(), h, e.timeout_ms)?;
+    let text = from_utf8(r.body).unwrap_or("");
+    let j = json.parse(text)
+        .map_err(fn(x: string) -> string { "${url}: ${r.status} without JSON" })?;
+    if (r.status != 200) {
+        let msg = match (json.member(j, "error")) {
+            Option.Some(err) => json.get_string(err, "message").unwrap_or(json.stringify(err)),
+            Option.None => text,
+        };
+        return Result.Err("${url}: ${r.status} ${msg}");
+    }
+    let data = json.get_array(j, "data").unwrap_or([]);
+    if (data.len() != texts.len()) {
+        return Result.Err("${url}: ${data.len()} embeddings for ${texts.len()} texts");
+    }
+    var out: [[float]] = [];
+    for i in 0..texts.len() {
+        out.push([]);
+    }
+    for d in data {
+        let at = json.get_int(d, "index").unwrap_or(-1);
+        if (at < 0 || at >= texts.len()) {
+            return Result.Err("${url}: an embedding with index ${at}");
+        }
+        let v = json.get_array(d, "embedding")
+            .unwrap_or([])
+            .map(fn(x: Json) -> float { json.as_float(x).unwrap_or(0.0) });
+        out[at] = vector.normalize(v);
+    }
+    Result.Ok(out)
+}
+
+/// One unit vector per text, in order.
+pub fn embed(e: Embedder, texts: [string]) -> Result<[[float]], string> {
+    if (e.kind == HASH) {
+        return Result.Ok(texts.map(fn(t: string) -> [float] { hash_one(e, t) }));
+    }
+    var out: [[float]] = [];
+    var i = 0;
+    while (i < texts.len()) {
+        let end = if (i + e.batch < texts.len()) { i + e.batch } else { texts.len() };
+        out = out + remote_batch(e, texts.slice(i, end))?;
+        i = end;
+    }
+    Result.Ok(out)
+}

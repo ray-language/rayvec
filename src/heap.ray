@@ -1,0 +1,101 @@
+//! A binary heap of (distance, id) pairs, min- or max-ordered by distance: the two priority
+//! queues of an HNSW search (candidates to visit, closest first; results kept, farthest on top).
+//! std has no heap, so here is one, on two parallel arrays.
+
+pub struct Heap {
+    dist: [float],
+    ids: [int],
+    /// true: the smallest distance is on top; false: the largest.
+    min: bool,
+}
+
+pub fn min_heap() -> Heap {
+    Heap { dist: [], ids: [], min: true }
+}
+
+pub fn max_heap() -> Heap {
+    Heap { dist: [], ids: [], min: false }
+}
+
+pub fn len(h: Heap) -> int {
+    h.ids.len()
+}
+
+// Whether distance `a` goes above `b`.
+fn above(h: Heap, a: float, b: float) -> bool {
+    if (h.min) { a < b } else { a > b }
+}
+
+pub fn push(h: Heap, d: float, id: int) {
+    h.dist.push(d);
+    h.ids.push(id);
+    // Sift up with a hole: parents move down until the new one fits.
+    var i = h.ids.len() - 1;
+    while (i > 0) {
+        let parent = (i - 1) / 2;
+        if (!above(h, d, h.dist[parent])) {
+            break;
+        }
+        h.dist[i] = h.dist[parent];
+        h.ids[i] = h.ids[parent];
+        i = parent;
+    }
+    h.dist[i] = d;
+    h.ids[i] = id;
+}
+
+// Puts (d, id) at `i` and sifts it down, children moving up into the hole.
+fn sift_down(h: Heap, start: int, d: float, id: int) {
+    let n = h.ids.len();
+    var i = start;
+    while (true) {
+        let l = 2 * i + 1;
+        if (l >= n) {
+            break;
+        }
+        let r = l + 1;
+        let child = if (r < n && above(h, h.dist[r], h.dist[l])) { r } else { l };
+        if (!above(h, h.dist[child], d)) {
+            break;
+        }
+        h.dist[i] = h.dist[child];
+        h.ids[i] = h.ids[child];
+        i = child;
+    }
+    h.dist[i] = d;
+    h.ids[i] = id;
+}
+
+/// The distance on top (the heap must not be empty).
+pub fn top_dist(h: Heap) -> float {
+    h.dist[0]
+}
+
+pub fn top_id(h: Heap) -> int {
+    h.ids[0]
+}
+
+/// Removes the top and returns (distance, id).
+pub fn pop(h: Heap) -> (float, int) {
+    let out = (h.dist[0], h.ids[0]);
+    let d = h.dist.pop().unwrap();
+    let id = h.ids.pop().unwrap();
+    if (h.ids.len() > 0) {
+        sift_down(h, 0, d, id);
+    }
+    out
+}
+
+/// Replaces the top with (d, id): a pop and a push in one pass.
+pub fn replace_top(h: Heap, d: float, id: int) {
+    sift_down(h, 0, d, id);
+}
+
+/// Every (distance, id), closest first.
+pub fn sorted(h: Heap) -> [(float, int)] {
+    var out: [(float, int)] = [];
+    for i in 0..h.ids.len() {
+        out.push((h.dist[i], h.ids[i]));
+    }
+    sort_by(out, fn(a: (float, int), b: (float, int)) -> bool { a.0 < b.0 })
+}

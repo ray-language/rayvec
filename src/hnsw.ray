@@ -1,0 +1,251 @@
+//! HNSW (Malkov & Yashunin): a layered graph where each node links to its nearest neighbours,
+//! fewer nodes on each layer up. A search goes greedily down the layers and then explores the
+//! bottom one with a beam of `ef` candidates. Distances are cosine on unit vectors.
+//!
+//! Nodes are never moved: a deleted one stays in the graph as a waypoint and is left out of the
+//! results (a store rebuilds the graph when too many are dead). The links of node n on layer l
+//! live in `links[first_slot[n] + l]`, one flat array of lists, so updating them is replacing
+//! one element.
+
+import std/math;
+import std/random;
+import heap;
+import vector;
+
+pub struct Hnsw {
+    /// Links per node on the upper layers, and on layer 0 (twice as many, as in the paper).
+    m: int,
+    m0: int,
+    ef_construction: int,
+    ml: float,
+    vecs: [[float]],
+    levels: [int],
+    first_slot: [int],
+    links: [[int]],
+    /// The node every search starts from (-1: empty), and its layer.
+    entry: int,
+    top: int,
+    deleted: [bool],
+    live: int,
+    /// Per node, the search that last visited it: a fresh mark per search instead of a set.
+    seen: [int],
+    mark: int,
+}
+
+pub fn new(m: int, ef_construction: int) -> Hnsw {
+    Hnsw {
+        m: m,
+        m0: m * 2,
+        ef_construction: ef_construction,
+        ml: 1.0 / math.ln(m as float),
+        vecs: [],
+        levels: [],
+        first_slot: [],
+        links: [],
+        entry: -1,
+        top: -1,
+        deleted: [],
+        live: 0,
+        seen: [],
+        mark: 0
+    }
+}
+
+pub fn size(h: Hnsw) -> int {
+    h.vecs.len()
+}
+
+fn slot(h: Hnsw, node: int, level: int) -> int {
+    h.first_slot[node] + level
+}
+
+fn random_level(h: Hnsw) -> int {
+    var u = random.next();
+    if (u <= 0.0) {
+        u = 1e-6;
+    }
+    let l = math.floor(0.0 - math.ln(u) * h.ml) as int;
+    if (l > 16) { 16 } else { l }
+}
+
+fn dist_to(h: Hnsw, q: [float], node: int) -> float {
+    vector.distance(q, h.vecs[node])
+}
+
+/// The `ef` nodes nearest to `q` on `level` reachable from `entries`, closest first.
+fn search_layer(h: Hnsw, q: [float], entries: [int], ef: int, level: int) -> [(float, int)] {
+    h.mark = h.mark + 1;
+    let mark = h.mark;
+    var cand = heap.min_heap();
+    var res = heap.max_heap();
+    for e in entries {
+        if (h.seen[e] != mark) {
+            h.seen[e] = mark;
+            let d = dist_to(h, q, e);
+            heap.push(cand, d, e);
+            heap.push(res, d, e);
+        }
+    }
+    while (heap.len(cand) > 0) {
+        let (d, c) = heap.pop(cand);
+        if (heap.len(res) >= ef && d > heap.top_dist(res)) {
+            break;
+        }
+        for nb in h.links[slot(h, c, level)] {
+            if (h.seen[nb] == mark) {
+                continue;
+            }
+            h.seen[nb] = mark;
+            let dn = dist_to(h, q, nb);
+            if (heap.len(res) < ef) {
+                heap.push(cand, dn, nb);
+                heap.push(res, dn, nb);
+            } else if (dn < heap.top_dist(res)) {
+                heap.push(cand, dn, nb);
+                heap.replace_top(res, dn, nb);
+            }
+        }
+    }
+    heap.sorted(res)
+}
+
+/// Picks up to `m` neighbours from `cands` (closest first) with the paper's heuristic: a
+/// candidate closer to an already chosen neighbour than to the base is skipped, which keeps
+/// links spread out; the skipped ones fill what is left.
+fn select(h: Hnsw, cands: [(float, int)], m: int) -> [int] {
+    var chosen: [int] = [];
+    var skipped: [int] = [];
+    for (d, c) in cands {
+        if (chosen.len() >= m) {
+            break;
+        }
+        var good = true;
+        for r in chosen {
+            if (vector.distance(h.vecs[c], h.vecs[r]) < d) {
+                good = false;
+                break;
+            }
+        }
+        if (good) {
+            chosen.push(c);
+        } else {
+            skipped.push(c);
+        }
+    }
+    for c in skipped {
+        if (chosen.len() >= m) {
+            break;
+        }
+        chosen.push(c);
+    }
+    chosen
+}
+
+/// Adds a unit vector; returns its node number.
+pub fn insert(h: Hnsw, v: [float]) -> int {
+    let id = h.vecs.len();
+    let level = random_level(h);
+    h.vecs.push(v);
+    h.levels.push(level);
+    h.first_slot.push(h.links.len());
+    for l in 0..level + 1 {
+        h.links.push([]);
+    }
+    h.deleted.push(false);
+    h.seen.push(0);
+    h.live = h.live + 1;
+    if (h.entry < 0) {
+        h.entry = id;
+        h.top = level;
+        return id;
+    }
+    var ep = [h.entry];
+    var l = h.top;
+    while (l > level) {
+        ep = [search_layer(h, v, ep, 1, l)[0].1];
+        l = l - 1;
+    }
+    l = if (level < h.top) { level } else { h.top };
+    while (l >= 0) {
+        let cands = search_layer(h, v, ep, h.ef_construction, l);
+        let neighbours = select(h, cands, h.m);
+        h.links[slot(h, id, l)] = neighbours;
+        let cap = if (l == 0) { h.m0 } else { h.m };
+        for nb in neighbours {
+            let s = slot(h, nb, l);
+            var list = h.links[s];
+            list.push(id);
+            if (list.len() > cap) {
+                let base = h.vecs[nb];
+                let scored = sort_by(
+                    list.map(fn(x: int) -> (float, int) { (vector.distance(base, h.vecs[x]), x) }),
+                    fn(a: (float, int), b: (float, int)) -> bool { a.0 < b.0 }
+                );
+                list = select(h, scored, cap);
+            }
+            h.links[s] = list;
+        }
+        ep = cands.map(fn(c: (float, int)) -> int { c.1 });
+        l = l - 1;
+    }
+    if (level > h.top) {
+        h.entry = id;
+        h.top = level;
+    }
+    id
+}
+
+/// Leaves a node out of every result from now on.
+pub fn remove(h: Hnsw, node: int) {
+    if (node >= 0 && node < h.deleted.len() && !h.deleted[node]) {
+        h.deleted[node] = true;
+        h.live = h.live - 1;
+    }
+}
+
+/// The `k` live nodes nearest to `q`, closest first, exploring with a beam of `ef`.
+pub fn search(h: Hnsw, q: [float], k: int, ef: int) -> [(float, int)] {
+    if (h.entry < 0 || h.live == 0 || k <= 0) {
+        return [];
+    }
+    var ep = [h.entry];
+    var l = h.top;
+    while (l > 0) {
+        ep = [search_layer(h, q, ep, 1, l)[0].1];
+        l = l - 1;
+    }
+    var beam = if (ef > k) { ef } else { k };
+    while (true) {
+        let found = search_layer(
+            h,
+            q,
+            ep,
+            beam,
+            0
+        ).filter(fn(c: (float, int)) -> bool { !h.deleted[c.1] });
+        // Dead waypoints take places in the beam: widen it until k live ones come back.
+        if (found.len() >= k || beam >= h.vecs.len()) {
+            return if (found.len() > k) { found.slice(0, k) } else { found };
+        }
+        beam = beam * 2;
+    }
+    []
+}
+
+/// The exact `k` nearest live nodes, by comparing with every one: the yardstick for recall.
+pub fn exact(h: Hnsw, q: [float], k: int) -> [(float, int)] {
+    var res = heap.max_heap();
+    for i in 0..h.vecs.len() {
+        if (h.deleted[i]) {
+            continue;
+        }
+        let d = dist_to(h, q, i);
+        if (heap.len(res) < k || d < heap.top_dist(res)) {
+            heap.push(res, d, i);
+            if (heap.len(res) > k) {
+                heap.pop(res);
+            }
+        }
+    }
+    heap.sorted(res)
+}

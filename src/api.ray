@@ -1,0 +1,216 @@
+//! The API, JSON over HTTP.
+//!
+//! ```
+//! GET    /v1/collections                      {collections: [{name, docs, dim, embedder}]}
+//! POST   /v1/collections/C/docs               {docs: [{id?, text, meta?}]}  → {added, ids}
+//! GET    /v1/collections/C/docs/ID            {id, text, meta}
+//! DELETE /v1/collections/C/docs/ID            {deleted}
+//! POST   /v1/collections/C/search             {query, k?, mode?, filter?}  → {hits}
+//! DELETE /v1/collections/C                    {dropped}
+//! ```
+//!
+//! Texts are embedded here, before they reach the store, so a slow embedder never holds the
+//! store up. A document without an id gets a UUIDv7. `mode` is hybrid (default), vector or text;
+//! `filter` is an object of metadata that must match exactly.
+
+import std/json;
+import std/url;
+import std/uuid;
+import net/webserver;
+import embed;
+import store;
+from std/json import Json;
+from net/webserver import Request, Response;
+
+pub struct Ctx {
+    store: Channel<store.Msg>,
+    embedder: embed.Embedder,
+    token: string,
+}
+
+/// The most documents in one request, and the most hits.
+pub const MAX_DOCS: int = 1000;
+
+pub const MAX_K: int = 100;
+
+fn reply(status: int, body: string) -> Response {
+    var r = webserver.text(status, body);
+    r.headers.insert("Content-Type", "application/json");
+    r
+}
+
+fn error(status: int, msg: string) -> Response {
+    reply(status, json.obj().field("error", msg).render())
+}
+
+fn info_json(i: store.Info) -> string {
+    json.obj()
+        .field("name", i.name)
+        .field("docs", i.docs)
+        .field("dim", i.dim)
+        .field("embedder", i.embedder)
+        .render()
+}
+
+pub fn hit_json(h: store.Hit) -> string {
+    json.obj()
+        .field("id", h.id)
+        .field("score", h.score)
+        .field("vector_rank", h.vector_rank)
+        .field("text_rank", h.text_rank)
+        .field("text", h.text)
+        .field("meta", h.meta)
+        .render()
+}
+
+fn add(ctx: Ctx, coll: string, body: Json) -> Response {
+    let items = json.get_array(body, "docs").unwrap_or([]);
+    if (items.len() == 0) {
+        return error(400, "docs must be a non-empty array of {id?, text, meta?}");
+    }
+    if (items.len() > MAX_DOCS) {
+        return error(413, "at most ${MAX_DOCS} documents per request");
+    }
+    var texts: [string] = [];
+    var ids: [string] = [];
+    var metas: [Json] = [];
+    for it in items {
+        let text = json.get_string(it, "text").unwrap_or("");
+        if (text.trim() == "") {
+            return error(400, "every document needs a non-empty text");
+        }
+        let meta = json.member(it, "meta").unwrap_or(Json.JNull);
+        match (meta) {
+            Json.JObject(_) => { },
+            Json.JNull => { },
+            _ => return error(400, "meta must be an object"),
+        }
+        texts.push(text);
+        let id = json.get_string(it, "id").unwrap_or("");
+        ids.push(if (id == "") { uuid.uuid_v7() } else { id });
+        metas.push(meta);
+    }
+    let vecs = match (embed.embed(ctx.embedder, texts)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return error(502, "embedding failed: ${e}"),
+    };
+    var docs: [store.Doc] = [];
+    for i in 0..texts.len() {
+        docs.push(store.Doc { id: ids[i], text: texts[i], meta: metas[i], vec: vecs[i] });
+    }
+    match (store.put_docs(ctx.store, coll, embed.fingerprint(ctx.embedder), docs)) {
+        Result.Ok(n) => reply(200, json.obj().field("added", n).field("ids", ids).render()),
+        Result.Err(e) => error(409, e),
+    }
+}
+
+fn search(ctx: Ctx, coll: string, body: Json) -> Response {
+    let text = json.get_string(body, "query").unwrap_or("");
+    if (text.trim() == "") {
+        return error(400, "query is required");
+    }
+    let mode = json.get_string(body, "mode").unwrap_or(store.HYBRID);
+    let k = json.get_int(body, "k").unwrap_or(10);
+    if (k < 1 || k > MAX_K) {
+        return error(400, "k is 1..${MAX_K}");
+    }
+    let filter: Map<string, string> = Map.new();
+    match (json.member(body, "filter")) {
+        Option.Some(Json.JObject(m)) => {
+            for (key, v) in m {
+                filter.insert(key, match (v) {
+                    Json.JStr(s) => s,
+                    other => json.stringify(other),
+                });
+            }
+        },
+        Option.Some(Json.JNull) => { },
+        Option.None => { },
+        _ => return error(400, "filter must be an object"),
+    }
+    let vec = if (mode == store.TEXT) {
+        []
+    } else {
+        match (embed.embed(ctx.embedder, [text])) {
+            Result.Ok(v) => v[0],
+            Result.Err(e) => return error(502, "embedding failed: ${e}"),
+        }
+    };
+    let q = store.Query {
+        collection: coll,
+        vec: vec,
+        text: text,
+        k: k,
+        mode: mode,
+        filter: filter
+    };
+    match (store.find(ctx.store, q)) {
+        Result.Ok(hits) => reply(200, `{"hits":[${hits.map(hit_json).join(",")}]}`),
+        Result.Err(e) => if (e.starts_with("no collection")) {
+            error(404, e)
+        } else {
+            error(400, e)
+        },
+    }
+}
+
+pub fn handle(ctx: Ctx, req: Request) -> Response {
+    if (ctx.token != "" && req.headers.get_or("authorization", "") != "Bearer ${ctx.token}") {
+        return error(401, "a bearer token is required");
+    }
+    if (req.path == "/healthz") {
+        return reply(200, `{"ok":true}`);
+    }
+    let parts = req.path
+        .split("/")
+        .filter(fn(p: string) -> bool { p != "" })
+        .map(fn(p: string) -> string { url.url_decode(p).unwrap_or(p) });
+    if (parts.len() < 2 || parts[0] != "v1" || parts[1] != "collections") {
+        return error(404, "no such endpoint");
+    }
+    if (parts.len() == 2 && req.method == "GET") {
+        return reply(200, `{"collections":[${store.list(ctx.store).map(info_json).join(",")}]}`);
+    }
+    let coll = if (parts.len() > 2) { parts[2] } else { "" };
+    if (parts.len() == 3 && req.method == "DELETE") {
+        return match (store.drop(ctx.store, coll)) {
+            Result.Ok(d) => reply(200, json.obj().field("dropped", d).render()),
+            Result.Err(e) => error(500, e),
+        };
+    }
+    if (parts.len() == 5 && parts[3] == "docs") {
+        let id = parts[4];
+        if (req.method == "GET") {
+            return match (store.get(ctx.store, coll, id)) {
+                Option.Some(d) => reply(
+                    200,
+                    json.obj()
+                        .field("id", d.id)
+                        .field("text", d.text)
+                        .field("meta", d.meta)
+                        .render()
+                ),
+                Option.None => error(404, "no document '${id}' in '${coll}'"),
+            };
+        }
+        if (req.method == "DELETE") {
+            return match (store.delete_doc(ctx.store, coll, id)) {
+                Result.Ok(d) => reply(200, json.obj().field("deleted", d).render()),
+                Result.Err(e) => error(404, e),
+            };
+        }
+    }
+    if (parts.len() == 4 && req.method == "POST") {
+        let body = match (json.parse(webserver.request_text(req).unwrap_or(""))) {
+            Result.Ok(j) => j,
+            Result.Err(e) => return error(400, "the body is not JSON: ${e}"),
+        };
+        if (parts[3] == "docs") {
+            return add(ctx, coll, body);
+        }
+        if (parts[3] == "search") {
+            return search(ctx, coll, body);
+        }
+    }
+    error(404, "no such endpoint")
+}

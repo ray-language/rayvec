@@ -1,0 +1,26 @@
+//! Vectors: normalization and the distance HNSW and brute force share. Everything stored is
+//! unit length, so cosine distance is 1 - dot.
+
+import std/math;
+
+pub fn dot(a: [float], b: [float]) -> float {
+    var s = 0.0;
+    for i in 0..a.len() {
+        s = s + a[i] * b[i];
+    }
+    s
+}
+
+/// `v` scaled to length 1 (a zero vector stays zero).
+pub fn normalize(v: [float]) -> [float] {
+    let n = math.sqrt(dot(v, v));
+    if (n == 0.0) {
+        return v;
+    }
+    v.map(fn(x: float) -> float { x / n })
+}
+
+/// Cosine distance of two unit vectors: 0 is the same direction, 2 the opposite.
+pub fn distance(a: [float], b: [float]) -> float {
+    1.0 - dot(a, b)
+}

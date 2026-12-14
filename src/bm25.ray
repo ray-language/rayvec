@@ -1,0 +1,158 @@
+//! BM25 over the documents' text: the half of hybrid search that finds exact words (a name, an
+//! error code, an identifier) that embeddings blur. Tokens are runs of letters and digits,
+//! lower-cased and with the accents of Latin letters folded (canción = cancion); no stemming.
+
+import std/math;
+
+pub struct Index {
+    k1: float,
+    b: float,
+    /// The documents that contain a term (removed ones are skipped when searching).
+    postings: Map<string, [int]>,
+    /// How many live documents contain a term.
+    df: Map<string, int>,
+    /// Term frequency per "doc:term".
+    tf: Map<string, int>,
+    /// Length in tokens of every live document.
+    lengths: Map<int, int>,
+    total_len: int,
+}
+
+pub fn new() -> Index {
+    Index {
+        k1: 1.2,
+        b: 0.75,
+        postings: Map.new(),
+        df: Map.new(),
+        tf: Map.new(),
+        lengths: Map.new(),
+        total_len: 0
+    }
+}
+
+fn unaccent(c: string) -> string {
+    match (c) {
+        "á" => "a",
+        "à" => "a",
+        "â" => "a",
+        "ä" => "a",
+        "ã" => "a",
+        "é" => "e",
+        "è" => "e",
+        "ê" => "e",
+        "ë" => "e",
+        "í" => "i",
+        "ì" => "i",
+        "î" => "i",
+        "ï" => "i",
+        "ó" => "o",
+        "ò" => "o",
+        "ô" => "o",
+        "ö" => "o",
+        "õ" => "o",
+        "ú" => "u",
+        "ù" => "u",
+        "û" => "u",
+        "ü" => "u",
+        "ç" => "c",
+        _ => c,
+    }
+}
+
+/// The tokens of a text, in order.
+pub fn tokens(text: string) -> [string] {
+    var out: [string] = [];
+    var cur = "";
+    for c in text.to_lower().chars() {
+        if (c.is_alphanumeric()) {
+            cur = cur + unaccent(to_string(c));
+        } else if (cur != "") {
+            out.push(cur);
+            cur = "";
+        }
+    }
+    if (cur != "") {
+        out.push(cur);
+    }
+    out
+}
+
+fn counts(text: string) -> (Map<string, int>, int) {
+    let m: Map<string, int> = Map.new();
+    let ts = tokens(text);
+    for t in ts {
+        m.insert(t, m.get_or(t, 0) + 1);
+    }
+    (m, ts.len())
+}
+
+pub fn add(ix: Index, doc: int, text: string) {
+    let (m, n) = counts(text);
+    for (t, c) in m {
+        var list = ix.postings.get_or(t, []);
+        list.push(doc);
+        ix.postings.insert(t, list);
+        ix.df.insert(t, ix.df.get_or(t, 0) + 1);
+        ix.tf.insert("${doc}:${t}", c);
+    }
+    ix.lengths.insert(doc, n);
+    ix.total_len = ix.total_len + n;
+}
+
+/// Forgets a document (its text tells which terms to update).
+pub fn remove(ix: Index, doc: int, text: string) {
+    if (!ix.lengths.contains_key(doc)) {
+        return;
+    }
+    let (m, n) = counts(text);
+    for (t, c) in m {
+        ix.df.insert(t, ix.df.get_or(t, 1) - 1);
+        ix.tf.remove("${doc}:${t}");
+    }
+    ix.lengths.remove(doc);
+    ix.total_len = ix.total_len - n;
+}
+
+/// The `k` best documents for `query`, best first, as (score, doc). Only documents for which
+/// `allowed` says yes count.
+pub fn search(ix: Index, query: string, k: int, allowed: fn(int) -> bool) -> [(float, int)] {
+    let n = ix.lengths.len();
+    if (n == 0) {
+        return [];
+    }
+    let avg = (ix.total_len as float) / (n as float);
+    let scores: Map<int, float> = Map.new();
+    var seen: [string] = [];
+    for t in tokens(query) {
+        if (seen.contains(t)) {
+            continue;
+        }
+        seen.push(t);
+        let df = ix.df.get_or(t, 0);
+        if (df == 0) {
+            continue;
+        }
+        let idf = math.ln(1.0 + ((n - df) as float + 0.5) / (df as float + 0.5));
+        for doc in ix.postings.get_or(t, []) {
+            if (!ix.lengths.contains_key(doc)) {
+                continue;
+            }
+            let f = ix.tf.get_or("${doc}:${t}", 0);
+            if (f == 0 || !allowed(doc)) {
+                continue;
+            }
+            let len = ix.lengths.get_or(doc, 0) as float;
+            let ff = f as float;
+            let part = idf * ff * (ix.k1 + 1.0) / (ff + ix.k1 * (1.0 - ix.b + ix.b * len / avg));
+            scores.insert(doc, scores.get_or(doc, 0.0) + part);
+        }
+    }
+    var out: [(float, int)] = [];
+    for (doc, s) in scores {
+        out.push((s, doc));
+    }
+    let ranked = sort_by(out, fn(a: (float, int), b: (float, int)) -> bool {
+        a.0 > b.0 || a.0 == b.0 && a.1 < b.1
+    });
+    if (ranked.len() > k) { ranked.slice(0, k) } else { ranked }
+}

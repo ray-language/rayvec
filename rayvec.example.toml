@@ -1,0 +1,19 @@
+# rayvec configuration. Copy to rayvec.toml.
+
+[server]
+listen = "127.0.0.1:9600"
+data = "data"
+token = ""          # a bearer token for the API; required to listen beyond loopback
+
+[embedder]
+kind = "hash"       # hash: no model, no network (shared words only) | openai: any /embeddings
+dim = 256
+# kind = "openai"
+# base_url = "http://127.0.0.1:11434/v1"   # Ollama; or https://api.openai.com/v1, …
+# model = "nomic-embed-text"
+# key_env = ""                              # e.g. OPENAI_API_KEY
+
+[index]
+m = 16
+ef_construction = 200
+ef_search = 64

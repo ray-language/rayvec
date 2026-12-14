@@ -1,0 +1,111 @@
+//! rayvec.toml:
+//!
+//!   [server]
+//!   listen = "127.0.0.1:9600"
+//!   data = "data"
+//!   token = ""                         # a bearer token for the API ("" = none; loopback only)
+//!
+//!   [embedder]
+//!   kind = "hash"                      # hash | openai
+//!   dim = 256                          # hash only
+//!   base_url = "http://127.0.0.1:11434/v1"   # openai: any OpenAI-compatible /embeddings
+//!   model = "nomic-embed-text"
+//!   key_env = ""                       # where the key comes from
+//!
+//!   [index]
+//!   m = 16
+//!   ef_construction = 200
+//!   ef_search = 64
+
+import std/toml;
+import embed;
+import store;
+from std/toml import TomlValue;
+
+pub struct Config {
+    host: string,
+    port: int,
+    data: string,
+    token: string,
+    embedder: embed.Embedder,
+    tuning: store.Tuning,
+}
+
+pub fn defaults() -> Config {
+    Config {
+        host: "127.0.0.1",
+        port: 9600,
+        data: "data",
+        token: "",
+        embedder: embed.hashed(256),
+        tuning: store.default_tuning()
+    }
+}
+
+fn text(v: TomlValue, key: string) -> Result<string, string> {
+    match (v) {
+        TomlValue.TStr(s) => Result.Ok(s),
+        _ => Result.Err("${key} must be a string"),
+    }
+}
+
+fn number(v: TomlValue, key: string) -> Result<int, string> {
+    match (v) {
+        TomlValue.TInt(n) => if (n > 0) {
+            Result.Ok(n)
+        } else {
+            Result.Err("${key} must be positive")
+        },
+        _ => Result.Err("${key} must be an integer"),
+    }
+}
+
+pub fn parse(src: string) -> Result<Config, string> {
+    var c = defaults();
+    var kind = embed.HASH;
+    var dim = 256;
+    var base_url = "";
+    var model = "";
+    var key_env = "";
+    for e in toml.parse_toml(src)? {
+        match (e.key) {
+            "server.listen" => {
+                let l = text(e.value, e.key)?;
+                let at = l.last_index_of(":").ok_or("server.listen is HOST:PORT")?;
+                c.host = l.substring(0, at);
+                c.port = parse_int(l.substring(at + 1, l.len())).ok_or(
+                    "server.listen is HOST:PORT"
+                )?;
+            },
+            "server.data" => c.data = text(e.value, e.key)?,
+            "server.token" => c.token = text(e.value, e.key)?,
+            "embedder.kind" => kind = text(e.value, e.key)?,
+            "embedder.dim" => dim = number(e.value, e.key)?,
+            "embedder.base_url" => base_url = text(e.value, e.key)?,
+            "embedder.model" => model = text(e.value, e.key)?,
+            "embedder.key_env" => key_env = text(e.value, e.key)?,
+            "index.m" => c.tuning.m = number(e.value, e.key)?,
+            "index.ef_construction" => c.tuning.ef_construction = number(e.value, e.key)?,
+            "index.ef_search" => c.tuning.ef_search = number(e.value, e.key)?,
+            _ => return Result.Err("unknown key '${e.key}'"),
+        }
+    }
+    if (kind == embed.HASH) {
+        c.embedder = embed.hashed(dim);
+    } else if (kind == embed.OPENAI) {
+        if (base_url == "" || model == "") {
+            return Result.Err("an openai embedder needs base_url and model");
+        }
+        let key = if (key_env == "") { "" } else { env(key_env).unwrap_or("") };
+        if (key_env != "" && key == "") {
+            return Result.Err("embedder.key_env names ${key_env}, which is empty");
+        }
+        c.embedder = embed.remote(base_url, model, key);
+    } else {
+        return Result.Err("embedder.kind is hash or openai");
+    }
+    if (c.host != "127.0.0.1" && c.host != "localhost" && c.host != "::1" && c.token == "") {
+        return Result.Err("listening on ${c.host} needs server.token");
+    }
+    Result.Ok(c)
+}

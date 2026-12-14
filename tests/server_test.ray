@@ -1,0 +1,175 @@
+// The service end to end: the API on an ephemeral port, the MCP provider over it, and the
+// openai embedder against a small /embeddings server.
+
+import std/fs;
+import std/json;
+import std/net;
+import net/webserver;
+import mcp/serve;
+import client;
+import config;
+import embed;
+import mcpserver;
+import server;
+from std/json import Json;
+
+fn rpc(id: int, method: string, params: string) -> string {
+    `{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}`
+}
+
+fn call(p: serve.Provider, tool: string, args: string) -> (string, bool) {
+    let line = serve.handle(p, rpc(1, "tools/call", `{"name":"${tool}","arguments":${args}}`))
+        .unwrap();
+    let r = json.member(json.parse(line).unwrap(), "result").unwrap();
+    let content = json.get_array(r, "content").unwrap();
+    (json.get_string(content[0], "text").unwrap(), json.get_bool(r, "isError").unwrap_or(false))
+}
+
+@test
+fn the_api_and_mcp_over_it() {
+    let dir = fs.make_temp_dir("rayvec-server").unwrap();
+    var cfg = config.defaults();
+    cfg.data = "${dir}/data";
+    cfg.token = "t0k";
+    let r = server.start(cfg, net.tcp_listen("127.0.0.1", 0).unwrap()).unwrap();
+    let c = client.Conn { api: "http://127.0.0.1:${r.port}", token: "t0k" };
+    assert(client.call(client.Conn { api: c.api, token: "" }, "GET", "/v1/collections", "")
+        .err()
+        .unwrap()
+        .contains("401"));
+
+    let added = client.call(c, "POST", "/v1/collections/runbook/docs", `{"docs":[
+{"id":"deploy","text":"Para desplegar ejecuta make release; la CI tiene que estar verde.","meta":{"team":"ops"}},
+{"id":"pool","text":"ECONNREFUSED al conectar con la base de datos: el pool de conexiones está agotado.","meta":{"team":"ops"}},
+{"text":"Los viernes comemos juntos.","meta":{"team":"people"}}]}`)
+        .unwrap();
+    assert_eq(json.get_int(added, "added").unwrap(), 3);
+    let ids = json.get_array(added, "ids").unwrap();
+    assert_eq(json.as_string(ids[0]).unwrap(), "deploy");
+    assert_eq(json.as_string(ids[2]).unwrap().len(), 36);
+    assert(client.call(c, "POST", "/v1/collections/runbook/docs", `{"docs":[{"text":"  "}]}`)
+        .err()
+        .unwrap()
+        .contains("non-empty text"));
+    assert(client.call(c, "POST", "/v1/collections/nope/search", `{"query":"x"}`)
+        .err()
+        .unwrap()
+        .contains("404"));
+
+    let p = mcpserver.build(c);
+    let list = serve.handle(p, rpc(2, "tools/list", "{}")).unwrap();
+    for name in ["list_collections", "search", "get_document", "add_documents", "delete_document"] {
+        assert(list.contains(`"name":"${name}"`));
+    }
+    let (colls, _) = call(p, "list_collections", "{}");
+    assert_eq(colls, "runbook: 3 documents, 256 dimensions, embedded with hash:256");
+    let (found, failed) = call(
+        p,
+        "search",
+        `{"collection":"runbook","query":"ECONNREFUSED base de datos","k":2}`
+    );
+    assert(!failed);
+    assert(found.starts_with("1. [pool] (meaning #1, words #1) {\"team\":\"ops\"}\nECONNREFUSED"));
+    let (only_people, _) = call(
+        p,
+        "search",
+        `{"collection":"runbook","query":"viernes","filter":{"team":"people"}}`
+    );
+    assert(only_people.contains("comemos juntos"));
+    assert(!only_people.contains("[pool]"));
+    let (doc, _) = call(p, "get_document", `{"collection":"runbook","id":"deploy"}`);
+    assert_eq(
+        doc,
+        "[deploy] {\"team\":\"ops\"}\nPara desplegar ejecuta make release; la CI tiene que estar verde."
+    );
+    let (more, _) = call(
+        p,
+        "add_documents",
+        `{"collection":"runbook","documents":[{"id":"oncall","text":"La guardia se pasa los lunes."}]}`
+    );
+    assert_eq(more, "1 document(s) in runbook: oncall");
+    let (gone, _) = call(p, "delete_document", `{"collection":"runbook","id":"deploy"}`);
+    assert_eq(gone, "deleted deploy from runbook");
+    let (missing, missing_failed) = call(
+        p,
+        "get_document",
+        `{"collection":"runbook","id":"deploy"}`
+    );
+    assert(missing_failed);
+    assert(missing.contains("404"));
+    let (bad, bad_failed) = call(
+        p,
+        "search",
+        `{"collection":"runbook","query":"x","mode":"fuzzy"}`
+    );
+    assert(bad_failed);
+    assert(bad.contains("mode is hybrid, vector or text"));
+    server.stop(r);
+    fs.remove_all(dir);
+}
+
+/// A stand-in for an embeddings server: each text becomes [len, 1, 0], answered out of order
+/// (index tells where each goes), and a text "boom" is a 500.
+fn embeddings_server() -> int {
+    let listener = net.tcp_listen("127.0.0.1", 0).unwrap();
+    let port = net.local_port(listener);
+    spawn(fn() {
+        let _ = webserver.serve_on(listener, fn(req: webserver.Request) -> webserver.Response {
+            let body = json.parse(webserver.request_text(req).unwrap_or("")).unwrap();
+            let input = json.get_array(body, "input").unwrap_or([]);
+            var data: [string] = [];
+            var i = input.len() - 1;
+            while (i >= 0) {
+                let t = json.as_string(input[i]).unwrap_or("");
+                if (t == "boom") {
+                    return webserver.text(500, `{"error":{"message":"model overloaded"}}`);
+                }
+                data.push(`{"index":${i},"embedding":[${t.len()},1,0]}`);
+                i = i - 1;
+            }
+            let auth = req.headers.get_or("authorization", "");
+            webserver.text(200, `{"model":"${auth}","data":[${data.join(",")}]}`)
+        });
+    });
+    port
+}
+
+@test
+fn the_openai_embedder() {
+    let port = embeddings_server();
+    var e = embed.remote("http://127.0.0.1:${port}/v1/", "m", "k1");
+    e.batch = 2;
+    let vs = embed.embed(e, ["abc", "a", "abcdefgh"]).unwrap();
+    assert_eq(vs.len(), 3);
+    // Normalized, in input order, across two batches.
+    assert(vs[0][0] > vs[1][0]);
+    assert(vs[2][0] > vs[0][0]);
+    assert_eq(embed.fingerprint(e), "openai:m");
+    assert(embed.embed(e, ["x", "boom"]).err().unwrap().contains("500 model overloaded"));
+}
+
+@test
+fn config_files() {
+    let c = config.parse(`
+[server]
+listen = "127.0.0.1:9700"
+data = "/tmp/x"
+
+[embedder]
+kind = "hash"
+dim = 64
+
+[index]
+m = 8
+`).unwrap();
+    assert_eq((c.port, c.embedder.dim, c.tuning.m, c.tuning.ef_search), (9700, 64, 8, 64));
+    assert(config.parse("[embedder]\nkind = \"openai\"")
+        .err()
+        .unwrap()
+        .contains("base_url and model"));
+    assert(config.parse("[server]\nlisten = \"0.0.0.0:9600\"")
+        .err()
+        .unwrap()
+        .contains("needs server.token"));
+    assert(config.parse("[server]\nport = 1").err().unwrap().contains("unknown key"));
+}

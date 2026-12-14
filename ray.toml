@@ -1,0 +1,9 @@
+[package]
+name = "rayvec"
+version = "0.1.0"
+raylang = "1.27.134"
+license = "Apache-2.0"
+
+[dependencies]
+net = "^0.18.3"
+mcp = "^0.3.2"

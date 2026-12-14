@@ -1,0 +1,337 @@
+//! rayvec: a vector and text search service.
+
+import std/fs;
+import std/json;
+import std/net;
+import std/random;
+import std/time;
+import mcp/serve;
+import chunk;
+import client;
+import config;
+import hnsw;
+import mcpserver;
+import server;
+import vector;
+from std/json import Json;
+
+const VERSION: string = "0.1.0";
+
+fn usage() -> string {
+    `rayvec ${VERSION} — documents found by meaning (embeddings, HNSW) and by words (BM25)
+
+  rayvec serve [--config rayvec.toml]
+  rayvec ingest COLLECTION PATH... [--max-chars 1200]
+                      text files (a directory: every .md .txt .ray … under it) in pieces,
+                      with {path, line, heading}; ids are PATH#N, so ingesting again replaces
+  rayvec search COLLECTION QUERY [--k 5] [--mode hybrid|vector|text]
+  rayvec collections
+  rayvec mcp          MCP over stdio for an agent: search, get, add, delete
+  rayvec bench [--n 20000] [--dim 64] [--queries 200] [--k 10] [--m 16] [--ef 64] [--clusters C]
+                      recall and speed of the index against brute force, in process
+
+  --api URL (RAYVEC_API, default http://127.0.0.1:9600), --token T (RAYVEC_TOKEN)
+`
+}
+
+fn flag(argv: [string], name: string, default: string) -> string {
+    for i in 0..argv.len() {
+        if (argv[i] == name && i + 1 < argv.len()) {
+            return argv[i + 1];
+        }
+    }
+    default
+}
+
+fn int_flag(argv: [string], name: string, default: int) -> int {
+    parse_int(flag(argv, name, "${default}")).unwrap_or(default)
+}
+
+const VALUED: [string] = [
+    "--config",
+    "--api",
+    "--token",
+    "--k",
+    "--mode",
+    "--max-chars",
+    "--n",
+    "--dim",
+    "--queries",
+    "--m",
+    "--ef",
+    "--clusters"
+];
+
+fn positional(argv: [string]) -> [string] {
+    var out: [string] = [];
+    var i = 1;
+    while (i < argv.len()) {
+        if (VALUED.contains(argv[i])) {
+            i = i + 2;
+        } else {
+            if (!argv[i].starts_with("--")) {
+                out.push(argv[i]);
+            }
+            i = i + 1;
+        }
+    }
+    out
+}
+
+fn env_or(name: string, default: string) -> string {
+    let v = env(name).unwrap_or("");
+    if (v == "") { default } else { v }
+}
+
+fn conn(argv: [string]) -> client.Conn {
+    client.Conn {
+        api: flag(argv, "--api", env_or("RAYVEC_API", "http://127.0.0.1:9600")),
+        token: flag(argv, "--token", env_or("RAYVEC_TOKEN", ""))
+    }
+}
+
+fn serve_cmd(argv: [string]) -> Result<int, string> {
+    let path = flag(argv, "--config", "rayvec.toml");
+    let cfg = if (fs.exists(path)) {
+        config.parse(fs.read_file(path)?)?
+    } else {
+        config.defaults()
+    };
+    let listener = net.tcp_listen(cfg.host, cfg.port)?;
+    let r = server.start(cfg, listener)?;
+    eprint(
+        "rayvec ${VERSION}: http://${cfg.host}:${r.port}, data in ${cfg.data}, embedder ${cfg.embedder.kind}${if (cfg.embedder.kind == "hash") { " (${cfg.embedder.dim})" } else { " ${cfg.embedder.model}" }}"
+    );
+    let sig = signals();
+    recv(sig);
+    server.stop(r);
+    Result.Ok(0)
+}
+
+const TEXT_EXTS: [string] = [
+    ".md",
+    ".txt",
+    ".ray",
+    ".toml",
+    ".rs",
+    ".py",
+    ".js",
+    ".ts",
+    ".go",
+    ".sh",
+    ".html",
+    ".css",
+    ".json",
+    ".yaml",
+    ".yml"
+];
+
+fn text_files(path: string) -> Result<[string], string> {
+    if (!fs.is_dir(path)) {
+        return Result.Ok([path]);
+    }
+    var out: [string] = [];
+    for name in fs.list_dir(path)?.sort() {
+        if (name.starts_with(".") || name == "node_modules" || name == "target") {
+            continue;
+        }
+        let full = "${path}/${name}";
+        if (fs.is_dir(full)) {
+            out = out + text_files(full)?;
+        } else if (TEXT_EXTS.any(fn(e: string) -> bool { name.ends_with(e) })) {
+            out.push(full);
+        }
+    }
+    Result.Ok(out)
+}
+
+fn ingest(argv: [string]) -> Result<int, string> {
+    let p = positional(argv);
+    if (p.len() < 2) {
+        return Result.Err("ingest COLLECTION PATH...");
+    }
+    let c = conn(argv);
+    let coll = p[0];
+    let max_chars = int_flag(argv, "--max-chars", 1200);
+    var files: [string] = [];
+    for root in p.slice(1, p.len()) {
+        files = files + text_files(root)?;
+    }
+    var total = 0;
+    for f in files {
+        let text = match (fs.read_file(f)) {
+            Result.Ok(t) => t,
+            Result.Err(e) => {
+                eprint("rayvec: skipping ${f}: ${e}");
+                continue;
+            },
+        };
+        let pieces = chunk.split(text, max_chars);
+        if (pieces.len() == 0) {
+            continue;
+        }
+        var docs: [string] = [];
+        for i in 0..pieces.len() {
+            let ch = pieces[i];
+            let meta = json.obj()
+                .field("path", f)
+                .field("line", ch.line)
+                .field("heading", ch.heading);
+            docs.push(json.obj()
+                .field("id", "${f}#${i}")
+                .field("text", ch.text)
+                .field("meta", meta)
+                .render());
+        }
+        // Batches of 64, so a big file is not one huge request.
+        var at = 0;
+        while (at < docs.len()) {
+            let end = if (at + 64 < docs.len()) { at + 64 } else { docs.len() };
+            client.call(
+                c,
+                "POST",
+                client.coll_path(coll) + "/docs",
+                `{"docs":[${docs.slice(at, end).join(",")}]}`
+            )?;
+            at = end;
+        }
+        total = total + pieces.len();
+        eprint("rayvec: ${f}: ${pieces.len()} piece(s)");
+    }
+    print("${total} piece(s) from ${files.len()} file(s) into ${coll}");
+    Result.Ok(0)
+}
+
+fn search_cmd(argv: [string]) -> Result<int, string> {
+    let p = positional(argv);
+    if (p.len() < 2) {
+        return Result.Err("search COLLECTION QUERY");
+    }
+    let body = json.obj()
+        .field("query", p.slice(1, p.len()).join(" "))
+        .field("k", int_flag(argv, "--k", 5))
+        .field("mode", flag(argv, "--mode", "hybrid"))
+        .render();
+    let j = client.call(conn(argv), "POST", client.coll_path(p[0]) + "/search", body)?;
+    let hits = json.get_array(j, "hits").unwrap_or([]);
+    for i in 0..hits.len() {
+        print(mcpserver.hit_text(hits[i], i + 1));
+        print("");
+    }
+    if (hits.len() == 0) {
+        print("nothing found");
+    }
+    Result.Ok(0)
+}
+
+fn rand_vec(dim: int) -> [float] {
+    var v: [float] = [];
+    for i in 0..dim {
+        v.push(random.next() * 2.0 - 1.0);
+    }
+    vector.normalize(v)
+}
+
+/// A unit vector near one of `centers` (or uniform when there are none): real embeddings come
+/// in clumps, and uniform random vectors are the hardest case an index can get.
+fn sample(dim: int, centers: [[float]]) -> [float] {
+    if (centers.len() == 0) {
+        return rand_vec(dim);
+    }
+    let c = centers[random.below(centers.len())];
+    let noise = rand_vec(dim);
+    var v: [float] = [];
+    for i in 0..dim {
+        v.push(c[i] + 0.35 * noise[i]);
+    }
+    vector.normalize(v)
+}
+
+/// Recall and speed of the graph against brute force, on random unit vectors.
+fn bench(argv: [string]) -> Result<int, string> {
+    let n = int_flag(argv, "--n", 20000);
+    let dim = int_flag(argv, "--dim", 64);
+    let queries = int_flag(argv, "--queries", 200);
+    let k = int_flag(argv, "--k", 10);
+    let ef = int_flag(argv, "--ef", 64);
+    random.seed(42);
+    var centers: [[float]] = [];
+    for i in 0..int_flag(argv, "--clusters", 0) {
+        centers.push(rand_vec(dim));
+    }
+    var h = hnsw.new(int_flag(argv, "--m", 16), 200);
+    let t0 = time.monotonic_millis();
+    for i in 0..n {
+        hnsw.insert(h, sample(dim, centers));
+    }
+    let build_ms = time.monotonic_millis() - t0;
+    var qs: [[float]] = [];
+    for i in 0..queries {
+        qs.push(sample(dim, centers));
+    }
+    let t1 = time.monotonic_millis();
+    var truth: [[int]] = [];
+    for q in qs {
+        truth.push(hnsw.exact(h, q, k).map(fn(c: (float, int)) -> int { c.1 }));
+    }
+    let exact_ms = time.monotonic_millis() - t1;
+    let t2 = time.monotonic_millis();
+    var found: [[int]] = [];
+    for q in qs {
+        found.push(hnsw.search(h, q, k, ef).map(fn(c: (float, int)) -> int { c.1 }));
+    }
+    let graph_ms = time.monotonic_millis() - t2;
+    var hits = 0;
+    for i in 0..queries {
+        for id in found[i] {
+            if (truth[i].contains(id)) {
+                hits = hits + 1;
+            }
+        }
+    }
+    let recall = (hits as float) / ((queries * k) as float);
+    let per = fn(ms: int) -> string {
+        let q = if (ms > 0) { (queries * 1000) / ms } else { 0 };
+        "${q} queries/s"
+    };
+    let shape = if (centers.len() > 0) { "in ${centers.len()} clusters" } else { "uniform" };
+    print("${n} vectors of ${dim} (${shape}), m ${h.m}, ef ${ef}, k ${k}, ${queries} queries");
+    print(
+        "build        ${build_ms} ms (${if (build_ms > 0) { (n * 1000) / build_ms } else { 0 }} inserts/s)"
+    );
+    print("brute force  ${exact_ms} ms, ${per(exact_ms)}");
+    print("hnsw         ${graph_ms} ms, ${per(graph_ms)}");
+    print("recall@${k}    ${recall}");
+    Result.Ok(0)
+}
+
+fn main() -> int {
+    let argv = args();
+    if (argv.len() == 0 || argv[0] == "--help" || argv[0] == "-h") {
+        print(usage());
+        return if (argv.len() == 0) { 2 } else { 0 };
+    }
+    let r = match (argv[0]) {
+        "serve" => serve_cmd(argv),
+        "ingest" => ingest(argv),
+        "search" => search_cmd(argv),
+        "collections" => mcpserver.list_collections(conn(argv)).map(fn(s: string) -> int {
+            print(s);
+            0
+        }),
+        "mcp" => Result.Ok(serve.stdio(mcpserver.build(conn(argv)))),
+        "bench" => bench(argv),
+        "--version" => {
+            print(VERSION);
+            Result.Ok(0)
+        },
+        other => Result.Err("unknown command '${other}'\n\n${usage()}"),
+    };
+    match (r) {
+        Result.Ok(n) => n,
+        Result.Err(e) => {
+            eprint("rayvec: ${e}");
+            1
+        },
+    }
+}
