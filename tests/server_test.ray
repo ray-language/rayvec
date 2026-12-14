@@ -69,7 +69,8 @@ fn the_api_and_mcp_over_it() {
         `{"collection":"runbook","query":"ECONNREFUSED base de datos","k":2}`
     );
     assert(!failed);
-    assert(found.starts_with("1. [pool] (meaning #1, words #1) {\"team\":\"ops\"}\nECONNREFUSED"));
+    assert(found.starts_with("1. [pool] (meaning #1, words #1, similarity 0."));
+    assert(found.contains(") {\"team\":\"ops\"}\nECONNREFUSED"));
     let (only_people, _) = call(
         p,
         "search",

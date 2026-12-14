@@ -11,7 +11,7 @@ from mcp/serve import Provider;
 
 pub const VERSION: string = "0.1.0";
 
-const INSTRUCTIONS: string = `rayvec keeps collections of text documents and finds them by meaning (embeddings, HNSW) and by words (BM25); hybrid search fuses both and is the default. Each hit says its rank in each list: a hit found only by words matched an exact term, one found only by vector is related in meaning. Metadata filters match exactly. Quote document ids when you use what you found.`;
+const INSTRUCTIONS: string = `rayvec keeps collections of text documents and finds them by meaning (embeddings, HNSW) and by words (BM25); hybrid search fuses both and is the default. Each hit says its rank in each list: a hit found only by words matched an exact term, one found only by vector is related in meaning. Its similarity (cosine, 1 the same, near 0 unrelated) says how close it is, not just its place: the first hit can still be unrelated. Metadata filters match exactly. Quote document ids when you use what you found.`;
 
 const SEARCH_SCHEMA: string = `{"type":"object","properties":{
 "collection":{"type":"string"},
@@ -63,6 +63,10 @@ pub fn hit_text(h: Json, n: int) -> string {
     }
     if (tr > 0) {
         found.push("words #${tr}");
+    }
+    match (json.get_float(h, "similarity")) {
+        Option.Some(v) => found.push("similarity ${v}"),
+        Option.None => { },
     }
     let meta = match (json.member(h, "meta")) {
         Option.Some(Json.JNull) => "",
@@ -147,7 +151,7 @@ pub fn build(c: client.Conn) -> Provider {
     serve.read_only_tool(
         p,
         "search",
-        "Finds documents by meaning and by words (hybrid), or by one of them. Each hit has its id, how it ranked in each list, its metadata and its text.",
+        "Finds documents by meaning and by words (hybrid), or by one of them. Each hit has its id, how it ranked in each list, its similarity to the query (not in text mode), its metadata and its text.",
         SEARCH_SCHEMA,
         fn(args: Json) -> Result<string, string> { search(c, args) }
     );

@@ -21,7 +21,10 @@ $ rayvec search apps "cómo se marca un hallazgo al re-medir" --k 2
 ```
 
 Cada resultado dice en qué puesto lo encontró cada lista: solo por palabras es que contiene el
-término; solo por significado, que habla de lo mismo con otras palabras.
+término; solo por significado, que habla de lo mismo con otras palabras. Y trae su `similarity`,
+el coseno entre la consulta y el documento (1 la misma dirección, cerca de 0 sin relación): el
+puesto es relativo, el primero puede no tener nada que ver; la similitud es absoluta y sirve para
+poner un umbral.
 
 ```
 rayvec serve [--config rayvec.toml]
@@ -64,12 +67,12 @@ GET    /v1/collections                      {collections: [{name, docs, dim, emb
 POST   /v1/collections/C/docs               {docs: [{id?, text, meta?}]}  → {added, ids}
 GET    /v1/collections/C/docs/ID            {id, text, meta}
 DELETE /v1/collections/C/docs/ID            {deleted}
-POST   /v1/collections/C/search             {query, k?, mode?, filter?}  → {hits}
+POST   /v1/collections/C/search             {query, k?, mode?, filter?}  → {hits: [{id, score, vector_rank, text_rank, similarity?, text, meta}]}
 DELETE /v1/collections/C                    {dropped}
 ```
 
 Un documento sin id recibe un UUIDv7; el mismo id reemplaza. `filter` es un objeto de metadatos
-que tienen que coincidir. Con `server.token`, todo pide `Authorization: Bearer`; sin él, solo se
+que tienen que coincidir. `similarity` falta en el modo `text`, que no calcula embeddings. Con `server.token`, todo pide `Authorization: Bearer`; sin él, solo se
 escucha en loopback.
 
 ## MCP

@@ -81,6 +81,13 @@ fn finds_by_words_meaning_and_filters() {
         .unwrap();
     assert_eq(vec_only[0].id, "vacation");
     assert_eq(vec_only[0].text_rank, 0);
+    // Similarity is absolute: close for the match, near zero for an unrelated document.
+    let sim = fn(h: store.Hit) -> float { h.similarity.unwrap_or(-1.0) };
+    assert(sim(vec_only[0]) > 0.3);
+    assert(vec_only.slice(1, vec_only.len()).all(fn(h: store.Hit) -> bool { sim(h) < 0.2 }));
+    var no_vec = query(e, "ECONNREFUSED", store.TEXT, none);
+    no_vec.vec = [];
+    assert(store.find(s, no_vec).unwrap()[0].similarity.is_none());
 
     let team: Map<string, string> = Map.new();
     team.insert("area", "team");
